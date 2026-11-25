@@ -91,14 +91,14 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   while the client thread is rendering the next one (torn frames).
   Two port-side invariants keep the world visible; both are easy to break:
   1. `bindSceneRasterizerToDisplay()` re-points the software rasterizer's
-     output array (`yw.ah`) at the display buffer through the client's own
-     `yw.ef(int[], int, int, float[])` (the call its `yi.ab(int)` resize path
+     output array (`zk.au`) at the display buffer through the client's own
+     `zk.ef(int[], int, int, float[])` (the call its `yi.ab(int)` resize path
      makes). The client only runs that on a desktop resize, so without this the
      3D scene is rasterised into the client's original target: a frozen frame
      with a live minimap. **Never bind a frame whose buffer just changed**: on a
-     resize frame the provider in flight is the previous buffer, and `yw.ef` also
+     resize frame the provider in flight is the previous buffer, and `zk.ef` also
      sets the *clip*, so binding it leaves the new array with the old clip and the
-     next scene paint dies with `ArrayIndexOutOfBoundsException` out of `yw.fb`
+     next scene paint dies with `ArrayIndexOutOfBoundsException` out of `zk.fb`
      (`length=384796; index=384796`), taking the client thread with it. The
      callbacks proxy skips the bind whenever the provider's size differs from the
      published frame size (`MainActivity`, see `docs/rendering.md` §3.1); the
@@ -106,7 +106,7 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
      rasterizer's reference to the `fq.aq` HSL→RGB palette (65536 entries) that
      every shaded fill reads; re-pointing it at the frame turns those lookups
      into screen-pixel reads (grey walls, black ground/trees/actors). The
-     client-internal names (`yw.ef`, `yw.ah`, `fq.aq`, `fa.ak`) are
+     client-internal names (`zk.ef`, `zk.au`, `fq.aq`, `fa.ak`) are
      version-specific and must be re-derived on a client bump
      (docs/telemetry-assessment.md §6).
   2. The frame bitmap is drawn with alpha disabled
@@ -217,7 +217,13 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   which sets the static boolean `Client.isResized()` returns and requests 7680×2160 from
   the shell, then verifies `isResized()` actually flipped. Those obfuscated names are the
   port's only version-specific display internals; re-derive them per the procedure added
-  to `docs/telemetry-assessment.md` §6. The switch is **one-way**: the fixed direction
+  to `docs/telemetry-assessment.md` §6. On client 1.13.8 none of them exist, and the
+  client-class `oz`/`ou`/`oc(int)` methods that also flip `isResized()` must **not** be
+  added as candidates: calling one re-derives the client's scrambled canvas fields and
+  the next frame-buffer allocation asks for ~4 GB (`uj.<init>` OOM, killing the client
+  thread). Fill is still usable when the user turns Resizable on in the game's own
+  options; the port then sees `isResized()` and resizes the canvas normally. The switch
+  is **one-way**: the fixed direction
   (`ms.bo(1, 0)`) corrupts the client's canvas fields in this environment (see the resize
   traps below), so fill *off* never calls an applier — at boot the client keeps its own
   fixed mode (what the port always ran) and after a fill session it stays resizable until
@@ -241,7 +247,7 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   frameH)`, floored so ≥360 rows remain), the content top below the app's 56-frame-row tab strip, and
   the chatbox (interface **162** root child 0, 519×165) and side-panel (`161:38`, 200×281) rects;
   `clipPortraitScene` re-points the 3D rasterizer at the same array with a band-tall clip
-  (`yw.ef(pixels, w, bandTop, depth)` — its height argument is the viewport the client projects
+  (`zk.ef(pixels, w, bandTop, depth)` — its height argument is the viewport the client projects
   through, so the scene is centred and scaled in the band, not cropped, verified on the device);
   `clearPortraitBottomBand` zeroes the band in the client's buffer; and `maskInactivePanel` blacks out
   everything in the *presented* copy except the selected panel. The band is **tabbed**: `Chat` or
@@ -258,9 +264,9 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   every other thread keeps running; the frame log's `stop=` field marks the client
   taking its own shutdown: `to.re` armed, `ClientDisplay.shutdownDeadline`):
   1. **Never bind the rasterizer to a pre-resize buffer** — see the render-loop bullet
-     above: `yw.ef` sets the array *and* the clip, so a stale bind leaves the new array
+     above: `zk.ef` sets the array *and* the clip, so a stale bind leaves the new array
      with the old clip and the next scene paint dies with
-     `ArrayIndexOutOfBoundsException` out of `yw.fb`, then `Callbacks.error`.
+     `ArrayIndexOutOfBoundsException` out of `zk.fb`, then `Callbacks.error`.
   2. **Never call `GameEngine.resizeCanvas()` for a size the canvas already has.** The
      mode applier (`ms.bo`, via `agh`) resizes the canvas itself when it switches
      modes, so `applyPendingFrameSize` reads `Client.getCanvasWidth/Height` back first

@@ -106,7 +106,7 @@ live frame size and the fallback reason.
     <line x1="760" y1="100" x2="788" y2="100"/>
   </g>
   <g fill="var(--muted)" font-size="12">
-    <text x="30" y="180">The software rasterizer writes the frame through the static yw.ah array, re-bound each frame by</text>
+    <text x="30" y="180">The software rasterizer writes the frame through the static zk.au array, re-bound each frame by</text>
     <text x="30" y="198">bindSceneRasterizerToDisplay(bufferProvider). The client thread owns every step up to frameSeq++.</text>
     <text x="30" y="216">The render thread owns setPixels + drawBitmap and presents exactly one completed frame per handshake.</text>
   </g>
@@ -136,7 +136,7 @@ the frame blit (`callbacks.draw`):
    screen, a loading state or a fullscreen interface (`getTopLevelInterfaceId() != 161`): the band is
    then *not* cleared and the whole canvas belongs to the client.
 2. `clipPortraitScene(provider, bandTop)` re-points the 3D rasterizer at the same display array with a
-   `bandTop`-tall clip (`yw.ef(pixels, w, bandTop, depth)`, §3.1's bind call). The height argument is
+   `bandTop`-tall clip (`zk.ef(pixels, w, bandTop, depth)`, §3.1's bind call). The height argument is
    the viewport the client projects through, so the scene comes out **centred and correctly scaled in
    the 70 % band**, not cropped — verified on the device. It is applied every frame because the
    client's own scene pass re-derives the clip.
@@ -231,18 +231,18 @@ starved. It never holds the canvas lock while idle.
 
 - **Symptom:** a static grey screen, or a frozen world with a still-live minimap. Nothing the client
   updates in the world region reaches the surface.
-- **Cause:** the client's software 3D rasterizer writes through its own static output array (`yw.ah`),
+- **Cause:** the client's software 3D rasterizer writes through its own static output array (`zk.au`),
   which the desktop runtime re-points on resize but the Android runtime never does. The app blits
   `appletPixels`, so unless the rasterizer writes into that same array the display buffer stays stale.
 - **Fix:** `bindSceneRasterizerToDisplay(bufferProvider)` re-points the target every frame. It reads
-  the provider's pixels, width, and height, fetches the static depth array `yw.aw`, and calls the
-  static `yw.ef(int[], int, int, float[])` — which sets output, clip, and depth together
+  the provider's pixels, width, and height, fetches the static depth array `zk.an`, and calls the
+  static `zk.ef(int[], int, int, float[])` — which sets output, clip, and depth together
   (`MainActivity.java`). It early-returns when the array reference is unchanged, so it is
-  idempotent, and it re-checks per frame because the client can re-point `yw.ah` behind the app's
+  idempotent, and it re-checks per frame because the client can re-point `zk.au` behind the app's
   back.
 - **Trap — never bind the pre-resize buffer.** The callbacks proxy skips the bind on a frame whose
   frame buffer *just* changed (`applyPendingFrameSize` returned true, or the provider's size differs
-  from the published frame size). `yw.ef` sets the array **and the clip**; the provider in flight on
+  from the published frame size). `zk.ef` sets the array **and the clip**; the provider in flight on
   a resize frame is the *previous* buffer, while the client's own resize path (`to.ahi` →
   `yi.ab(int)`) has already moved the target array to the new one. Binding the stale buffer therefore
   leaves the rasteriser with the new array and the *old* clip, and the next scene paint writes past
@@ -263,7 +263,7 @@ starved. It never holds the canvas lock while idle.
   screen pixels — walls take grey from the upper screen, ground and tree trunks go black
   (`MainActivity.java`). `paletteInvariant()` checks the palette references are still intact
   and is surfaced in the frame log (§8).
-- The client-internal names `yw.ef`, `yw.ah`, `yw.aw`, `fq.aq`, `fa.ak` are version-specific and must
+- The client-internal names `zk.ef`, `zk.au`, `zk.an`, `fq.aq`, `fa.ak` are version-specific and must
   be re-derived after a client bump; see [telemetry-assessment.md](telemetry-assessment.md) §6 for the
   procedure.
 

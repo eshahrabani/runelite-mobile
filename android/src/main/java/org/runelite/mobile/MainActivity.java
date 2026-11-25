@@ -310,6 +310,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private final Runnable updatePollTask = this::startUpdateCheckAsync;
     private boolean updatePollActive;
     private boolean updateInProgress;
+    /** One network check at a time: onResume and the poll task otherwise race each other. */
+    private boolean updateCheckInFlight;
+    /** The live "update available" dialog, so overlapping checks cannot stack copies. */
+    private android.app.AlertDialog updateDialog;
     private String lastVersionCheckStamp;
 
     private String codebase = "";
@@ -1887,11 +1891,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     // ═══════════════════════════════════════════════════════════════════════
 
     private void startUpdateCheckAsync() {
+        if (updateCheckInFlight) {
+            return;
+        }
+        updateCheckInFlight = true;
         updatePollHandler.removeCallbacks(updatePollTask);
         new Thread(() -> {
             String latest = ClientUpdater.fetchAvailableClientVersion();
             String installed = ClientUpdater.installedClientVersion(this);
             runOnUiThread(() -> {
+                updateCheckInFlight = false;
                 updateClientStatus(latest, installed);
                 boolean newer = latest != null && installed != null && !installed.equals("unknown")
                     && compareVersions(latest, installed) > 0;
@@ -1984,7 +1993,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void showUpdateDialog(String latest, String installed) {
-        new AlertDialog.Builder(this)
+        if (updateDialog != null && updateDialog.isShowing()) {
+            // Another check (onResume vs the poll task) got here first: one dialog is enough.
+            return;
+        }
+        android.app.AlertDialog dialog = new AlertDialog.Builder(this)
             .setTitle("RuneLite client update available")
             .setMessage("A new game client is available (v" + installed + " -> v" + latest + ").\n\n"
                 + "Download and install it now? (~6 MB, takes seconds.) "
@@ -1993,7 +2006,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             .setPositiveButton("Update now", (d, w) -> runClientUpdate(latest))
             .setNegativeButton("Later", (d, w) -> declinedVersion = latest)
             .setCancelable(true)
-            .show();
+            .create();
+        dialog.setOnDismissListener(d -> updateDialog = null);
+        updateDialog = dialog;
+        dialog.show();
     }
 
     private void runClientUpdate(String version) {
@@ -3690,15 +3706,15 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             sb.append(" bp=null");
         }
         try {
-            Class<?> yw = cl.loadClass("yw");
-            java.lang.reflect.Field faj = yw.getDeclaredField("aj");
-            faj.setAccessible(true);
-            int[] ywPx = (int[]) faj.get(null);
-            sb.append(" yw.aj=").append(ywPx == null ? "null" : System.identityHashCode(ywPx) + "(" + ywPx.length + ")");
-            sb.append(" yw.ay=").append(yw.getDeclaredField("ay").getInt(null));
-            sb.append(" yw.aq=").append(yw.getDeclaredField("aq").getInt(null));
+            Class<?> zk = cl.loadClass("zk");
+            java.lang.reflect.Field fau = zk.getDeclaredField("au");
+            fau.setAccessible(true);
+            int[] ywPx = (int[]) fau.get(null);
+            sb.append(" zk.au=").append(ywPx == null ? "null" : System.identityHashCode(ywPx) + "(" + ywPx.length + ")");
+            sb.append(" zk.ak=").append(zk.getDeclaredField("ak").getInt(null));
+            sb.append(" zk.as=").append(zk.getDeclaredField("as").getInt(null));
         } catch (Exception e) {
-            sb.append(" yw=ERR");
+            sb.append(" zk=ERR");
         }
         return sb.toString();
     }
@@ -3871,25 +3887,24 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
      * Points the software 3D rasterizer's output at the display buffer the app
      * blits.
      *
-     * The rasterizer writes its frame through the static `yw.ah` array, which
-     * `yw.ef(int[], int, int, float[])` sets together with the clip and the
-     * depth array. The client only calls that from its resize path (its own
-     * `yi.ab(int)`), which never runs on this port — the frame size is fixed —
-     * so without this call the 2D UI lands in the display buffer while the 3D
-     * scene is rasterised into the client's original target: a frozen frame
-     * with a live minimap.
+     * The rasterizer writes its frame through the static `zk.au` array, which
+     * `zk.ef(int[], int, int, float[])` sets together with the clip and the
+     * depth array. The client only calls that from its resize path, which never
+     * runs on this port — the frame size is fixed — so without this call the 2D
+     * UI lands in the display buffer while the 3D scene is rasterised into the
+     * client's original target: a frozen frame with a live minimap.
      *
-     * Do NOT retarget `fa.ak` (the per-rasterizer palette reference, initialised
-     * from `fq.aq`): it is the 65536-entry HSL->RGB table every shaded fill
-     * reads (`var0.ak[hslIndex]`), not a pixel target. Pointing it at the frame
-     * makes those lookups return screen pixels — walls take grey/stone from the
-     * upper screen while ground, tree trunks and actors go black.
+     * Do NOT retarget the per-rasterizer palette reference (the 65536-entry
+     * HSL->RGB table every shaded fill reads, `var0.ak[hslIndex]`): it is not a
+     * pixel target. Pointing it at the frame makes those lookups return screen
+     * pixels — walls take grey/stone from the upper screen while ground, tree
+     * trunks and actors go black.
      *
      * Nothing in the public API can retarget the rasterizer, so the client's own
      * internals are reached by name; those names are version-specific and must
      * be re-derived on a client bump (docs/telemetry-assessment.md §6).
      *
-     * Idempotent and re-checked per frame: the client can re-point `yw.ah`
+     * Idempotent and re-checked per frame: the client can re-point `zk.au`
      * behind our back, and the display array can be replaced.
      */
     private volatile int lastInterfaceDrawn = -1;
@@ -4018,8 +4033,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             if (pixels == null) return;
 
             if (rasterizerTargetField == null) {
-                Class<?> rasterizer = cl.loadClass("yw");
-                java.lang.reflect.Field target = rasterizer.getField("ah");
+                Class<?> rasterizer = cl.loadClass("zk");
+                java.lang.reflect.Field target = rasterizer.getField("au");
                 target.setAccessible(true);
                 rasterizerTargetField = target;
             }
@@ -4027,8 +4042,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
             int[] size = bufferProviderSize(bufferProvider);
             if (size == null) return;
-            Class<?> rasterizer = cl.loadClass("yw");
-            float[] depth = (float[]) rasterizer.getField("aw").get(null);
+            Class<?> rasterizer = cl.loadClass("zk");
+            float[] depth = (float[]) rasterizer.getField("an").get(null);
             Method bind = rasterizer.getDeclaredMethod("ef", int[].class, int.class, int.class, float[].class);
             bind.setAccessible(true);
             bind.invoke(null, pixels, size[0], size[1], depth);
@@ -4093,8 +4108,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 bufferProviderPixelsMethod = bufferProviderIface.getMethod("getPixels");
             }
             int[] px = (int[]) bufferProviderPixelsMethod.invoke(provider);
-            Class<?> rasterizer = cl.loadClass("yw");
-            float[] depth = (float[]) rasterizer.getField("aw").get(null);
+            Class<?> rasterizer = cl.loadClass("zk");
+            float[] depth = (float[]) rasterizer.getField("an").get(null);
             Method ef = rasterizer.getDeclaredMethod("ef", int[].class, int.class, int.class, float[].class);
             ef.setAccessible(true);
             ef.invoke(null, px, size[0], top, depth);

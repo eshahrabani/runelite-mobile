@@ -196,14 +196,32 @@ public final class RuneLiteHost {
             Log.i(TAG, "runeLiteDir=" + runeLiteDir.getAbsolutePath());
 
             Class<?> moduleClass = loader.loadClass("net.runelite.client.RuneLiteModule");
-            Constructor<?> moduleCtor = moduleClass.getConstructor(
-                okHttpClass, Supplier.class, runtimeConfigLoaderClass,
-                boolean.class, boolean.class, boolean.class, File.class, String.class,
-                boolean.class, boolean.class);
             Supplier<Object> clientSupplier = () -> client;
-            Object module = moduleCtor.newInstance(okHttp, clientSupplier, runtimeConfigLoader,
-                false /* developerMode */, false /* safeMode */, true /* disableTelemetry */,
-                sessionFile, null /* profile */, false /* insecureWriteCredentials */, true /* noupdate */);
+            // RuneLite 1.13.3 added a `character` argument after `profile` (null = no
+            // character switching). The client jar can be newer than this APK because the
+            // launcher updates it independently, so accept both shapes -- pinning one is
+            // what made the host fail with NoSuchMethodException after the 1.13.3 bump.
+            Object module;
+            try {
+                Constructor<?> moduleCtor = moduleClass.getConstructor(
+                    okHttpClass, Supplier.class, runtimeConfigLoaderClass,
+                    boolean.class, boolean.class, boolean.class, File.class, String.class,
+                    String.class, boolean.class, boolean.class);
+                module = moduleCtor.newInstance(okHttp, clientSupplier, runtimeConfigLoader,
+                    false /* developerMode */, false /* safeMode */, true /* disableTelemetry */,
+                    sessionFile, null /* profile */, null /* character */,
+                    false /* insecureWriteCredentials */, true /* noupdate */);
+            } catch (NoSuchMethodException modernShape) {
+                Constructor<?> moduleCtor = moduleClass.getConstructor(
+                    okHttpClass, Supplier.class, runtimeConfigLoaderClass,
+                    boolean.class, boolean.class, boolean.class, File.class, String.class,
+                    boolean.class, boolean.class);
+                module = moduleCtor.newInstance(okHttp, clientSupplier, runtimeConfigLoader,
+                    false /* developerMode */, false /* safeMode */, true /* disableTelemetry */,
+                    sessionFile, null /* profile */,
+                    false /* insecureWriteCredentials */, true /* noupdate */);
+                Log.i(TAG, "RuneLiteModule: pre-1.13.3 constructor (no character argument)");
+            }
 
             // Guice.createInjector(RuneLiteModule) with the module array built through the
             // child loader, because com.google.inject.Module is an asset-dex type now.

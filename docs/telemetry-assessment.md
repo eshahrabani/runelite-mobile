@@ -169,9 +169,19 @@ On a client version bump (watch `bootstrap.json` / `client-version.txt`):
      fixed bounds — and the corrupt canvas state it leaves behind made the next client-side
      resize throw `NegativeArraySizeException` out of `tx.<init>`, killing the client thread.
      That is why fill off leaves the client's display mode alone.
-   - the 3D rasterizer's binding method `yw.ef(int[], int, int, float[])` with its static target
-     field `yw.ah` and depth array `yw.aw` (`bindSceneRasterizerToDisplay`), and the palette
-     statics `fq.aq`, `fq.az/an/ah` and `fa.ak` (`paletteInvariant`).
+     **1.13.8:** `ms`/`ne`/`nw`/`nv` are gone. `client.oz(int)`, `client.ou(int)` and
+     `client.oc(int)` also set `client.ec` (the field `isResized()` returns), but invoking
+     one from the port makes the next frame-buffer allocation ask for ~4 GB
+     (`uj.<init>`, `Failed to allocate a 4341209648 byte allocation`) and kills the client
+     thread. Do not add them as candidates until the canvas read-back is proven to
+     round-trip; fill still works when Resizable is set in the game's own options.
+   - the 3D rasterizer's binding method with its static target field and depth array
+     (`bindSceneRasterizerToDisplay`). **1.13.8:** `zk.ef(int[], int, int, float[])`,
+     target `zk.au`, depth `zk.an` (the pre-1.13.8 names were `yw.ef`/`yw.ah`/`yw.aw`).
+     The palette statics checked by `paletteInvariant` (`fq.aq`, `fq.az/an/ah`, `fa.ak`)
+     have also moved and the probe reports `pal=ERR` on 1.13.8; re-derive them from the
+     same structural role (a 65536-entry HSL→RGB int table and the rasterizer objects
+     that reference it) before trusting the `pal=` field again.
    - the client's own resize path is reached through the **public** `GameEngine.resizeCanvas()`
      (`to.ahi(int)` behind it), which writes the canvas size and allocates the new frame buffer;
      the size is read back through `Client.getCanvasWidth/Height`, so the port never names the

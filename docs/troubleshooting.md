@@ -42,13 +42,13 @@ this page only routes you. Diagnostic surfaces and exact log-field meanings are 
   presented frame.
 - **Why.** The client's software rasterizer still writes into its original `int[]` target instead
   of the display buffer. `MainActivity.bindSceneRasterizerToDisplay` re-points the static
-  rasterizer output field (`yw.ah`) at `BufferProvider.getPixels()` through the client's own
-  `yw.ef(int[], int, int, float[])`, the call its resize path makes; the client only runs that on
+  rasterizer output field (`zk.au`) at `BufferProvider.getPixels()` through the client's own
+  `zk.ef(int[], int, int, float[])`, the call its resize path makes; the client only runs that on
   a desktop resize, which never happens here. The minimap is drawn by a different path, so it
   keeps animating over the frozen scene.
 - **Fix.** Confirm the `Bound 3D rasterizer target to display buffer …` log appears
   (`MainActivity.bindSceneRasterizerToDisplay`). If it does not, look for `Rasterizer bind failed: …`:
-  the obfuscated names `yw.ah`/`yw.ef` (and the depth array `yw.aw` passed to it) no longer exist for
+  the obfuscated names `zk.au`/`zk.ef` (and the depth array `zk.an` passed to it) no longer exist for
   the installed client version — the client was bumped and the internal names must be re-derived per
   [telemetry-assessment.md](telemetry-assessment.md) §6. In the throttled `callbacks.draw` line, a
   frozen `world=` with a changing `bridge=` is the same failure from the other side.
@@ -69,7 +69,7 @@ this page only routes you. Diagnostic surfaces and exact log-field meanings are 
   ones.
 - **Known causes, both about resizing the client's canvas** (see
   [rendering.md](rendering.md) §1.1/§3.1): binding the rasterizer to a *pre-resize* buffer
-  (`ArrayIndexOutOfBoundsException` out of `yw.fb`, `length=384796; index=384796` was the
+  (`ArrayIndexOutOfBoundsException` out of `zk.fb`, `length=384796; index=384796` was the
   resize-frame signature) and calling `GameEngine.resizeCanvas()` for a size the canvas already has
   (`NegativeArraySizeException` out of `tx.<init>`, reachable through the mode applier's own resize).
   For a hang instead of an exit — `LoginTick` printing but no exception, `stop=clear` — use the
@@ -83,7 +83,7 @@ this page only routes you. Diagnostic surfaces and exact log-field meanings are 
   that every shaded fill and model face reads (`MainActivity.paletteInvariant`). If `fa.ak` was
   re-pointed at the frame buffer, those palette lookups read screen pixels instead of palette
   entries, which collapses to grey/black. `fa.ak` is **not** a pixel target.
-- **Fix.** Never retarget `fa.ak`; only `yw.ah` is a pixel target. Confirm the `pal=` field of the
+- **Fix.** Never retarget `fa.ak`; only `zk.au` is a pixel target. Confirm the `pal=` field of the
   `callbacks.draw` line reports `ok`: `pal=BAD(<non-zero>/65536)` means a rasterizer's `fa.ak` no
   longer points at the `fq.aq` array (the `az`/`ah`/`an` slots the check walks), `pal=ERR` means the
   reflective lookup itself failed. The version-specific names are re-derived on a client bump

@@ -20,7 +20,7 @@ import java.lang.reflect.Method;
  * The one version-specific internal is the display-mode applier, found by name in the
  * candidate order below ({@code ms.bo(int, byte)} is the method the game itself calls
  * with the user's preference; {@code client.ne/nw/nv(int)} are duplicates that set the
- * same flag -- the static boolean {@code client.eu} that {@code isResized()} returns).
+ * same flag -- the static boolean {@code client.ec} that {@code isResized()} returns).
  * Calling the game's own applier keeps its side effects in place: the
  * {@code ResizeableChanged} post on the RuneLite bus and the 7680x2160 maximum-size
  * request. Re-derive these names on a client bump -- see
@@ -30,7 +30,7 @@ final class ClientDisplay {
 
     private static final String TAG = "RuneLiteMobile";
 
-    /** The client's resizable display mode ({@code client.eu = true}). */
+    /** The client's resizable display mode ({@code client.ec = true}). */
     static final int MODE_RESIZABLE = 2;
 
     private ClientDisplay() {
@@ -98,6 +98,12 @@ final class ClientDisplay {
     /**
      * The display-mode appliers, in candidate order: {@code ms.bo(int, byte)} (the game's
      * own settings path), then {@code ne}/{@code nw}/{@code nv}(int) on the client class.
+     * The 1.13.8 client exposes {@code oz}/{@code ou}/{@code oc}(int) on the client class,
+     * which also flip {@code isResized()}, but invoking them from here re-derives the
+     * client's scrambled canvas fields and the next frame-buffer allocation asks for
+     * ~4 GB ({@code uj.<init>} OOM, taking the client thread down). They must not be
+     * added back without re-deriving the applier contract (which argument/mode and
+     * whether the canvas read-back round-trips).
      */
     private static Method[] modeAppliers(Object client, ClassLoader cl) {
         if (modeAppliers != null) {
