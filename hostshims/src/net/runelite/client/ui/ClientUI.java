@@ -19,6 +19,7 @@ import java.awt.geom.AffineTransform;
 import java.awt.image.BufferedImage;
 import java.awt.image.ColorModel;
 import java.util.ArrayDeque;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.TreeSet;
 import javax.inject.Inject;
@@ -98,7 +99,11 @@ public class ClientUI extends javax.swing.JFrame implements UiBridge.SidebarActi
 	private ClientToolbarPanel toolbarPanel;
 	private JButton sidebarNavBtn;
 
-	private final TreeSet<NavigationButton> sidebarEntries = new TreeSet<>(NavigationButton.COMPARATOR);
+	private static final Comparator<NavigationButton> NAVIGATION_COMPARATOR =
+		Comparator.comparingInt(NavigationButton::getPriority)
+			.thenComparing(NavigationButton::getTooltip);
+
+	private final TreeSet<NavigationButton> sidebarEntries = new TreeSet<>(NAVIGATION_COMPARATOR);
 	private final Deque<HistoryEntry> selectedTabHistory = new ArrayDeque<>();
 	private NavigationButton selectedTab;
 	private boolean sidebarAvailable = true;
@@ -136,10 +141,14 @@ public class ClientUI extends javax.swing.JFrame implements UiBridge.SidebarActi
 		sidebar.addChangeListener(e -> onTabChanged());
 		sidebar.addMouseListener(new TabPopupListener());
 
-		toolbarPanel = new ClientToolbarPanel(false);
+		toolbarPanel = new ClientToolbarPanel();
+		toolbarPanel.setInSidebar(true);
+		JPanel toolbarWrap = new JPanel(new BorderLayout());
+		toolbarWrap.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+		toolbarWrap.add(toolbarPanel, BorderLayout.SOUTH);
 		// Upstream anchors the strip of panel-less navigation buttons (and the toggle)
 		// to the end of the tab strip through this client property.
-		sidebar.putClientProperty("JTabbedPane.trailingComponent", toolbarPanel.createSidebarPanel());
+		sidebar.putClientProperty("JTabbedPane.trailingComponent", toolbarWrap);
 
 		sidebarNavBtn = toolbarPanel.add(NavigationButton.builder()
 			.priority(Integer.MIN_VALUE)
