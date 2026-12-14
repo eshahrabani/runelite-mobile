@@ -3,6 +3,7 @@ package org.runelite.mobile;
 import android.util.Log;
 
 import java.lang.reflect.Method;
+import org.runelite.mobile.bridge.PortraitBridge;
 
 /**
  * Drives the injected client's own display state: its resizable-vs-fixed display mode
@@ -338,6 +339,12 @@ final class ClientDisplay {
         return panelDst;
     }
 
+
+    /** Clears native touch mappings when portrait mode goes off. */
+    static void clearPortraitNative() {
+        PortraitBridge.clearLayout();
+    }
+
     /**
      * Inverts the portrait panel transform: a frame point inside the presented panel is
      * mapped back to the client widget it was scaled from. Writes {@code out} and returns
@@ -345,6 +352,9 @@ final class ClientDisplay {
      * outside it (black band / game area).
      */
     static boolean mapPortraitPoint(int x, int y, int[] out) {
+        if (PortraitBridge.isActive()) {
+            return PortraitBridge.mapPoint(x, y, out);
+        }
         int[] src = panelSrc, dst = panelDst;
         if (src == null || dst == null || src[2] <= 0 || src[3] <= 0 || dst[2] <= 0 || dst[3] <= 0) {
             return false;
@@ -361,6 +371,9 @@ final class ClientDisplay {
 
     /** True when a frame point is on the presented portrait panel. */
     static boolean insidePortraitPanel(int x, int y) {
+        if (PortraitBridge.isActive()) {
+            return PortraitBridge.inside(x, y);
+        }
         int[] dst = panelDst;
         return dst != null && dst[2] > 0 && dst[3] > 0
             && x >= dst[0] && x < dst[0] + dst[2]
@@ -374,6 +387,10 @@ final class ClientDisplay {
      * native widget positions behind the band.
      */
     static void mapPortraitPointClamped(int x, int y, int[] out) {
+        if (PortraitBridge.isActive()) {
+            PortraitBridge.mapPointClamped(x, y, out);
+            return;
+        }
         int[] src = panelSrc, dst = panelDst;
         if (src == null || dst == null || src[2] <= 0 || src[3] <= 0 || dst[2] <= 0 || dst[3] <= 0) {
             return;
@@ -415,19 +432,43 @@ final class ClientDisplay {
                 sideRect = null;
                 panelSrc = null;
                 panelDst = null;
+                PortraitBridge.clearLayout();
                 return "inactive";
             }
             Object chat = widget(client, GROUP_CHAT, CHILD_CHAT);
             if (chat == null) {
                 appliedTopRow = 0;
                 appliedContentTop = 0;
+                chatRect = null;
+                sideRect = null;
                 panelSrc = null;
                 panelDst = null;
+                PortraitBridge.clearLayout();
                 return "pending";    // the chatbox is not loaded yet
             }
-            int bandTop = Math.round(frameH * 0.70f);
-            if (frameH - bandTop < MIN_BAND) {
-                bandTop = Math.max(1, frameH - MIN_BAND);
+            chatRect = rectOf(chat);
+            if (chatRect == null || chatRect[2] <= 0 || chatRect[3] <= 0) {
+                appliedTopRow = 0;
+                appliedContentTop = 0;
+                panelSrc = null;
+                panelDst = null;
+                PortraitBridge.clearLayout();
+                return "pending";
+            }
+            // Chat is a wide, short strip: size its band to its native aspect instead of
+            // letterboxing it inside the side panel's 30 % band. The game gets the rest.
+            int bandTop;
+            if (tab == 0 && chatRect != null && chatRect[2] > 0 && chatRect[3] > 0) {
+                int wanted = (int) Math.ceil(frameW * (double) chatRect[3] / chatRect[2]);
+                int maxContent = Math.max(1, frameH - TAB_ROWS - 1);
+                if (wanted > maxContent) wanted = maxContent;
+                if (wanted < 1) wanted = 1;
+                bandTop = Math.max(1, frameH - TAB_ROWS - wanted);
+            } else {
+                bandTop = Math.round(frameH * 0.70f);
+                if (frameH - bandTop < MIN_BAND) {
+                    bandTop = Math.max(1, frameH - MIN_BAND);
+                }
             }
             int contentTop = bandTop + TAB_ROWS;
             int contentH = Math.max(1, frameH - contentTop);
@@ -442,11 +483,10 @@ final class ClientDisplay {
             // the 200x281 inventory/panel root; its tab rows and paging arrows are siblings,
             // so the source is widened to the smallest child that contains the slot (the
             // 241x335 side column on 1.13.8) -- otherwise the top/bottom tab rows are cut.
-            if (reload || periodic || sideRect == null) {
+            if (sizeChanged || reload || periodic || sideRect == null) {
                 sideRect = widenSideRect(client, tli,
                     rectOf(findSideSlot(client, tli, frameW, frameH)));
             }
-            chatRect = rectOf(chat);
             panelSrc = clipPanelRect(tab == 0 ? chatRect : sideRect, frameW, frameH);
             panelDst = fitPanelDst(panelSrc, frameW, contentTop, contentH);
             appliedTopRow = bandTop;
@@ -474,6 +514,7 @@ final class ClientDisplay {
             sideRect = null;
             panelSrc = null;
             panelDst = null;
+            PortraitBridge.clearLayout();
             Log.w(TAG, "portrait layout unavailable: " + t);
             return "unavailable: " + t;
         }

@@ -113,7 +113,7 @@ live frame size and the fallback reason.
 </svg>
 ```
 
-### 1.2 Portrait mode: the 70/30 band
+### 1.2 Portrait mode: native-reconstructed tabbed HUD band
 
 The launcher's **Display** card has a `Portrait` pill (`portraitMode`, persisted as `portrait`). It
 switches the activity to `SCREEN_ORIENTATION_PORTRAIT` at runtime — the manifest keeps
@@ -121,43 +121,63 @@ switches the activity to `SCREEN_ORIENTATION_PORTRAIT` at runtime — the manife
 keyboardHidden` in `configChanges`, so the rotation re-lays out the running activity instead of
 recreating it (the booted client survives; `pidof` is unchanged across a toggle) — and asks for a
 **765-wide frame at the surface's aspect** (`requestGeometry`): portrait mode deliberately bypasses
-`FILL_PIXEL_BUDGET`, because 765 is a *layout* floor (the chat is 519 px and the side panel 200-241 px
-of the client's own UI) and only the top 70 % is 3D. Portrait also forces the client's resizable mode
-on (`setupClientDisplay` accepts `fillEnabled || portraitMode`); a failure sets `portraitFailed` and
-falls back to the 765×503 letterbox, exactly like a fill failure.
+`FILL_PIXEL_BUDGET`, because 765 is a *layout* floor (the chat is 519 px and the side column 241 px of
+the client's own UI). Portrait also forces the client's resizable mode on (`setupClientDisplay`
+accepts `fillEnabled || portraitMode`); a failure sets `portraitFailed` and falls back to the 765×503
+letterbox, exactly like a fill failure.
 
-The split is *presentation plus a widget measurement*, in this order, on the client thread right after
-the frame blit (`callbacks.draw`):
+The HUD bottom band is **reconstructed natively** from the live widget tree, in this order on the
+client thread right after the frame blit (`callbacks.draw`):
 
 1. `ClientDisplay.applyPortraitLayout(client, cl, frameW, frameH, tab)` **measures** — it never writes
-   a widget. It reports the band's top row (`round(0.70 * frameH)`, floored so at least 360 rows
-   remain), the content top below the app's tab strip (`TAB_ROWS` = 56 frame rows), and the two panel
-   rects, and returns `ok` / `pending` / `inactive` / `unavailable: …`. `inactive` is anything but
+   a widget. It reports the band top, the content top below the app's tab strip (`TAB_ROWS` = 56
+   frame rows), the chatbox (interface **162**, root child 0, 519×165) and side-column (right-hand
+   241×335 container of interface 161) rects, and returns `ok` / `pending` / `inactive` /
+   `unavailable: …`. **Chat** is a wide, short strip, so its band is sized to its native aspect
+   (`ceil(765 * 165 / 519) = 244` content rows at the bottom); **Side panel** keeps the 70/30 split
+   (`round(0.70 * frameH)`, floored so ≥360 rows remain). `inactive` is anything but
    `GameState.LOGGED_IN` with `getTopLevelInterfaceId() == 161` — the welcome screen, a loading
-   state, or fullscreen interface; the band is then *not* cleared and the whole canvas belongs to the
-   client. The game-state check matters: after a logout the welcome screen can still report 161.
+   state, or a fullscreen interface; the band is then *not* cleared and the whole canvas belongs to
+   the client. The game-state check matters: after a logout the welcome screen can still report 161.
 2. `clipPortraitScene(provider, bandTop)` re-points the 3D rasterizer at the same display array with a
    `bandTop`-tall clip (`zk.ef(pixels, w, bandTop, depth)`, §3.1's bind call). The height argument is
    the viewport the client projects through, so the scene comes out **centred and correctly scaled in
-   the 70 % band**, not cropped — verified on the device. It is applied every frame because the
-   client's own scene pass re-derives the clip.
+   the game area**, not cropped. It is applied every frame because the client's own scene pass
+   re-derives the clip.
 3. `clearPortraitBottomBand(provider)` zeroes the band rows in the client's own frame buffer, so the
    band starts black each frame instead of keeping the previous scene.
-4. `presentPortraitPanel()` copies the active panel out of the *presented* copy
-   (`appletPixels`), clears the whole band, and stages the copy for the render thread, which draws
-   it in an **aspect-preserving fitted rect** centred in the band's content area with a
-   nearest-neighbour `drawBitmap` (`portraitPanelPaint`; the panel is scaled uniformly, never
-   stretched). The band is tabbed — **Chat** (the chatbox, `InterfaceID.CHATBOX` =
-   interface 162, root child 0, 519×165 at the band's bottom-left) or **Side panel** (the side
-   column: 241×335 on 1.13.8, widened from the 200×281 panel root to include its top/bottom tab rows
-   and paging arrows) — and the client keeps drawing both, so the clear is what makes the band
-   one-panel-at-a-time. Staging the *presented* copy is deliberate: the client's buffer is repainted
-   before every blit. Touch coordinates are inverted through the same transform
-   (`ClientDisplay.mapPortraitPoint`, applied once in `emitPoint` and `dispatchMouseWheel`), so the
-   fitted panel's buttons address the widget pixel under the finger.
-   The band also gates input: an `ACTION_DOWN` in the band outside the panel is suppressed (it used
-   to reach the world and walk), and a gesture that reaches the band from outside is clamped to the
-   panel (`mapPortraitPointClamped`) so a release cannot turn into a world click.
+4. `presentPortraitPanel()` calls `PortraitNativeRenderer.render(...)` → asset-dex
+   `org.runelite.mobile.asset.PortraitUiRenderer`, which reads the original frame `appletPixels`
+   before the band is cleared and writes a `frameW × contentH` reconstructed buffer:
+   - **Chat** redraws the live chat widget tree (static, dynamic and nested children) using the
+     client's own `FontTypeFace.drawWidgetText` / `zk.au` scratch rasterizer and sprite cache
+     (`getSprites`, sprite/widget overrides), including alt/hover colours and opacity. If the widget
+     API exposes no drawable descendants (e.g. a flattened nested interface), it falls back to the
+     clean (context-menu-free) source crop at the same uniform scale; the nested interface host
+     (`161:96`) supplies flattened/sibling top-level widgets when the root's children are not
+     exposed.
+   - **Side panel** turns the 14 top/bottom tab cells into one touch row and decomposes the active
+     interface's visible widget tree (`findActiveRoot` → `collectComponents`, descending full-size
+     content wrappers and keeping headers/thin scrollbars) into source-cropped components. The
+     components are re-flowed as a uniform-scale responsive grid into the wide content rect (no
+     stretching, no letterbox gaps); a clean side-panel cache keeps context-menu pixels out of the
+     tiles.
+   - An open HUD context menu is overlaid from the current source frame (`renderMenu`) and prepended
+     to the touch mappings. Mappings are flat destination/source quads published to the core
+     `org.runelite.mobile.bridge.PortraitBridge` (parent-first shared by app and asset dex).
+   The renderer never mutates widget layout (the client's layout pass rewrites `setSize` /
+   `setForcedPosition` between frames, and re-running panel scripts leaves the side panel empty).
+   If the native renderer throws or is unavailable, `presentPortraitPanel` clears the mapping and
+   falls back to the old uniform aspect-fit bitmap copy (`ClientDisplay.fitPanelDst`), then blanks
+   the band in `appletPixels` and stages the buffer for the nearest-neighbour render-thread blit.
+   The band is **tabbed** — `Chat` or `Side panel` (host pill strip at the band's top edge,
+   `portraitTab` in prefs; its layout follows the band top when the two heights differ). Touch
+   coordinates are inverted through the published quads (`ClientDisplay.mapPortraitPoint` →
+   `PortraitBridge.mapPoint`, applied once in `emitPoint` and `dispatchMouseWheel`), so each tile's
+   buttons address the original widget pixel. The band also gates input: an `ACTION_DOWN` in the
+   band outside a mapped tile is suppressed (it used to reach the world and walk), and a gesture that
+   reaches the band from outside is clamped to a tile (`mapPortraitPointClamped`) so a release
+   cannot turn into a world click.
 
 The step order matters: **the notify (`frameSeq++`) must come after step 4.** When the render thread
 was notified first it copied `appletPixels` before the mask ran — both panels stayed visible, and the
@@ -166,17 +186,9 @@ holding `renderLock`, and only then is the completed frame handed over.
 
 The tab strip itself is host chrome (`MainActivity.buildPortraitTabs`): two pills at the band's top
 edge, positioned from the live fit rect (`layoutPortraitTabs`), hidden while the launcher is up or
-the layout is inactive, and persisted as `portraitTab` (`chat`/`side`).
-
-**The panels keep the client's own sizes.** The chatbox and the side panel are fixed-size interfaces
-whose rows are *siblings* of the root widget (the chat root reports no children at all), and the
-client's layout pass rewrites their position and size between frames: a `setSize` was reverted, a
-`setForcedPosition` offset moved the root without its rows, and re-running the panels' scripts left
-the side panel empty. So the host does not reshape the widgets: it copies the active panel's pixels
-and fits them into the band's content rect with a uniform scale (centred, aspect ratio preserved;
-`ClientDisplay.fitPanelDst`), and `mapPortraitPoint` inverts that exact scale for touch. The chat
-source is 519×165 (width-limited, so it fills the frame width); the side source is the 241×335 side
-column so the top/bottom tab rows are not cut off (height-limited, so it fills the band height).
+the layout is inactive, and persisted as `portraitTab` (`chat`/`side`). Because the chat and side
+bands have different heights, `callbacks.draw` re-runs `layoutPortraitTabs` whenever
+`portraitTopRow` changes.
 
 
 ## 2. The frame handshake

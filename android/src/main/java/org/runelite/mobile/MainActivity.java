@@ -2578,8 +2578,14 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                                             layoutPortraitTabs();
                                                         });
                                                     }
-                                                    portraitTopRow = "ok".equals(status)
+                                                    int newTopRow = "ok".equals(status)
                                                         ? ClientDisplay.appliedTopRow() : 0;
+                                                    if (portraitTopRow != newTopRow) {
+                                                        portraitTopRow = newTopRow;
+                                                        // The chat band and the side band have different
+                                                        // heights; move the host tab strip with the band.
+                                                        runOnUiThread(() -> layoutPortraitTabs());
+                                                    }
                                                     if (portraitTopRow > 0) {
                                                         // The scene is clipped to the band's top and the band
                                                         // itself is blanked, so the HUD tabs own every pixel
@@ -2594,6 +2600,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                                     portraitLayoutStatus = "off";
                                                     portraitTopRow = 0;
                                                     portraitPanelVisible = false;
+                                                    ClientDisplay.clearPortraitNative();
                                                 }
                                                 if (publish) {
                                                     // Hand the completed (and portrait-processed) frame to
@@ -4258,11 +4265,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private boolean portraitPanelVisible;
 
     /**
-     * Stages the selected portrait panel for the render thread: copies its pixels out of
-     * {@code appletPixels}, clears the whole band, and records the destination (the
-     * aspect-preserving fit inside the band's content rect). The render thread scales the
-     * panel with one uniform factor per axis at surface resolution; a Java per-pixel
-     * scale here would be too slow.
+     * Reconstructs the selected portrait HUD panel for the render thread. The asset-dex
+     * {@link PortraitNativeRenderer} redraws the chat widget tree or re-flows the side
+     * panel's components into a frame-sized content buffer; if it cannot run, the old
+     * uniform aspect-fit bitmap copy is staged instead. The band in {@code appletPixels}
+     * is blanked either way so the render thread draws only the reconstructed panel into
+     * the app's fitted destination rect.
      *
      * <p>Runs on the client thread after the blit and before {@code frameSeq} is bumped,
      * under {@code renderLock}: the render thread must see the cleared band and the staged
@@ -4270,13 +4278,39 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
      */
     private void presentPortraitPanel() {
         int[] px = appletPixels;
-        int[] src = ClientDisplay.appliedPanelRect();
-        int[] dst = ClientDisplay.appliedPanelDst();
         int bandTop = portraitTopRow;
+        int contentTop = ClientDisplay.appliedContentTop();
         portraitPanelVisible = false;
-        if (px == null || frameW <= 0 || frameH <= 0 || bandTop <= 0) {
+        if (px == null || frameW <= 0 || frameH <= 0 || bandTop <= 0
+            || contentTop <= 0 || contentTop >= frameH) {
             return;
         }
+        int contentW = frameW;
+        int contentH = frameH - contentTop;
+        boolean nativeRendered = false;
+        if (clientObject != null && clientClass != null) {
+            int need = contentW * contentH;
+            if (portraitPanelScratch.length < need) {
+                portraitPanelScratch = new int[need];
+            }
+            nativeRendered = PortraitNativeRenderer.render(clientObject,
+                clientClass.getClassLoader(), px, frameW, frameH, bandTop, contentTop,
+                portraitTab, ClientDisplay.appliedSideRect(), portraitPanelScratch);
+        }
+        if (nativeRendered) {
+            // The renderer read the original client frame; the band in the presented
+            // frame is blanked and the render thread overlays the reconstructed panel.
+            fillRows(px, bandTop, frameH, 0, frameW);
+            portraitPanelSrcW = contentW;
+            portraitPanelSrcH = contentH;
+            portraitPanelDst = new int[]{0, contentTop, frameW, contentH};
+            portraitPanelVisible = true;
+            return;
+        }
+        // Fallback: the old aspect-preserving bitmap copy path.
+        ClientDisplay.clearPortraitNative();
+        int[] src = ClientDisplay.appliedPanelRect();
+        int[] dst = ClientDisplay.appliedPanelDst();
         boolean copied = false;
         int srcW = 0, srcH = 0;
         if (src != null && src[2] > 0 && src[3] > 0) {
