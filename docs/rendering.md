@@ -132,9 +132,10 @@ the frame blit (`callbacks.draw`):
 1. `ClientDisplay.applyPortraitLayout(client, cl, frameW, frameH, tab)` **measures** — it never writes
    a widget. It reports the band's top row (`round(0.70 * frameH)`, floored so at least 360 rows
    remain), the content top below the app's tab strip (`TAB_ROWS` = 56 frame rows), and the two panel
-   rects, and returns `ok` / `pending` / `inactive` / `unavailable: …`. `inactive` is the welcome
-   screen, a loading state or a fullscreen interface (`getTopLevelInterfaceId() != 161`): the band is
-   then *not* cleared and the whole canvas belongs to the client.
+   rects, and returns `ok` / `pending` / `inactive` / `unavailable: …`. `inactive` is anything but
+   `GameState.LOGGED_IN` with `getTopLevelInterfaceId() == 161` — the welcome screen, a loading
+   state, or fullscreen interface; the band is then *not* cleared and the whole canvas belongs to the
+   client. The game-state check matters: after a logout the welcome screen can still report 161.
 2. `clipPortraitScene(provider, bandTop)` re-points the 3D rasterizer at the same display array with a
    `bandTop`-tall clip (`zk.ef(pixels, w, bandTop, depth)`, §3.1's bind call). The height argument is
    the viewport the client projects through, so the scene comes out **centred and correctly scaled in
@@ -142,12 +143,26 @@ the frame blit (`callbacks.draw`):
    client's own scene pass re-derives the clip.
 3. `clearPortraitBottomBand(provider)` zeroes the band rows in the client's own frame buffer, so the
    band starts black each frame instead of keeping the previous scene.
-4. `maskInactivePanel()` blanks the band in the *presented* copy (`appletPixels`) except the active
-   panel's rect. The band is tabbed — **Chat** (the chatbox, `InterfaceID.CHATBOX` = interface 162,
-   root child 0, 519×165 at the band's bottom-left) or **Side panel** (the toplevel's side slot,
-   `161:38` on 1.13.2, 200×281 plus its paging arrows) — and the client keeps drawing both, so the
-   mask is what makes the band one-panel-at-a-time. Masking the *presented* copy is deliberate: the
-   client's buffer is repainted before every blit.
+4. `presentPortraitPanel()` copies the active panel out of the *presented* copy
+   (`appletPixels`), clears the whole band, and stages the copy for the render thread, which draws
+   it in an **aspect-preserving fitted rect** centred in the band's content area with a
+   nearest-neighbour `drawBitmap` (`portraitPanelPaint`; the panel is scaled uniformly, never
+   stretched). The band is tabbed — **Chat** (the chatbox, `InterfaceID.CHATBOX` =
+   interface 162, root child 0, 519×165 at the band's bottom-left) or **Side panel** (the side
+   column: 241×335 on 1.13.8, widened from the 200×281 panel root to include its top/bottom tab rows
+   and paging arrows) — and the client keeps drawing both, so the clear is what makes the band
+   one-panel-at-a-time. Staging the *presented* copy is deliberate: the client's buffer is repainted
+   before every blit. Touch coordinates are inverted through the same transform
+   (`ClientDisplay.mapPortraitPoint`, applied once in `emitPoint` and `dispatchMouseWheel`), so the
+   fitted panel's buttons address the widget pixel under the finger.
+   The band also gates input: an `ACTION_DOWN` in the band outside the panel is suppressed (it used
+   to reach the world and walk), and a gesture that reaches the band from outside is clamped to the
+   panel (`mapPortraitPointClamped`) so a release cannot turn into a world click.
+
+The step order matters: **the notify (`frameSeq++`) must come after step 4.** When the render thread
+was notified first it copied `appletPixels` before the mask ran — both panels stayed visible, and the
+inventory flickered between masked and unmasked frames. All five steps run on the client thread while
+holding `renderLock`, and only then is the completed frame handed over.
 
 The tab strip itself is host chrome (`MainActivity.buildPortraitTabs`): two pills at the band's top
 edge, positioned from the live fit rect (`layoutPortraitTabs`), hidden while the launcher is up or
@@ -157,10 +172,11 @@ the layout is inactive, and persisted as `portraitTab` (`chat`/`side`).
 whose rows are *siblings* of the root widget (the chat root reports no children at all), and the
 client's layout pass rewrites their position and size between frames: a `setSize` was reverted, a
 `setForcedPosition` offset moved the root without its rows, and re-running the panels' scripts left
-the side panel empty. So "the active panel fills the band's width" is not reachable from the widget
-API without breaking the panels' contents and their touch mapping; the band shows one panel at its
-native size and everything else is black. Making them genuinely wider needs either the client's own
-stretch mode or a host-side scaled copy *plus* a matching inverse transform in the touch path.
+the side panel empty. So the host does not reshape the widgets: it copies the active panel's pixels
+and fits them into the band's content rect with a uniform scale (centred, aspect ratio preserved;
+`ClientDisplay.fitPanelDst`), and `mapPortraitPoint` inverts that exact scale for touch. The chat
+source is 519×165 (width-limited, so it fills the frame width); the side source is the 241×335 side
+column so the top/bottom tab rows are not cut off (height-limited, so it fills the band height).
 
 
 ## 2. The frame handshake
@@ -173,9 +189,12 @@ grabs the frame
 `Image` via reflection (`args[0].getClass().getMethod("getImage")`), and inside `synchronized
 (renderLock)` either delegates to `Hooks.draw` (which composites overlays and blits the frame into
 `args[1]`) or does `((java.awt.Graphics) args[1]).drawImage(img, 0, 0, null)` when no host is running.
-Only then does it bump `frameSeq` and `renderLock.notifyAll()` (a frame drawn through the previous
-frame buffer is skipped instead), and on the first *presented* frame it sets
-`firstFramePresented` so the boot overlay hides.
+While still holding `renderLock` it then runs the portrait post-processing (§1.2: measure, clip,
+clear, `presentPortraitPanel`) when portrait mode is on. Only after that does it bump `frameSeq` and
+`renderLock.notifyAll()` (a frame drawn through the previous frame buffer is skipped instead), and on
+the first *presented* frame it sets `firstFramePresented` so the boot overlay hides. The portrait step
+must stay on this side of the notify: the mask/scaler edits `appletPixels`, and notifying first made
+the render thread copy the pre-mask frame.
 
 ```mermaid
 sequenceDiagram
@@ -190,6 +209,7 @@ sequenceDiagram
     P->>H: "Hooks.draw(args)"
     H->>H: "composite plugin overlays into the client frame"
     H->>P: "return"
+    P->>P: "portrait: apply/clip/clear/presentPortraitPanel()"
     P->>P: "frameSeq++ ; renderLock.notifyAll()  // unless the frame buffer just changed"
     R->>P: "wait on renderLock while frameSeq == lastDrawnSeq"
     P-->>R: "frame ready"

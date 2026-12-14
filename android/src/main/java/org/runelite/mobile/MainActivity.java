@@ -13,6 +13,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Process;
@@ -101,7 +102,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     /** Render-thread only: the geometry renderBitmap/srcRect/fit* were built for. */
     private int geoW, geoH, geoSurfaceW, geoSurfaceH;
     private final Paint scalePaint = new Paint();
-    /** Render-thread only; paints the letterbox bars. */
+    /** Render-thread only: the staged portrait panel and its filtered stretch. */
+    private Bitmap portraitPanelBitmap;
+    private final Paint portraitPanelPaint = new Paint();
+    private final Rect portraitPanelSrcRect = new Rect();
+    private final RectF portraitPanelDstRect = new RectF();
+    private boolean portraitDrawPanel;
+    /** Render-thread only: paints the letterbox bars. */
     private final Paint barPaint = new Paint();
     private static java.awt.Component clientInstance;
     private static Object clientObject;
@@ -174,6 +181,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private int touchDownX = -1;
     private int touchDownY = -1;
     private long touchDownWhen = 0;
+    /** Scratch for the portrait panel's inverse scale (one point per event). */
+    private final int[] mappedTouch = new int[2];
     /** A leftover finger after a camera gesture: drop its events until it lifts. */
     private boolean suppressUntilUp = false;
     /** No two-finger gesture decided yet. */
@@ -290,6 +299,8 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     private String leg2State;
     private String leg2Nonce;
     private boolean loginActive = false;
+    /** One Play-triggered OAuth refresh at a time. */
+    private boolean sessionRefreshing = false;
     /** True when loopback :80 could not be bound and leg 2's fragment must be pasted back. */
     private boolean manualConsentCapture;
     /** "Paste login link" pill in the login overlay; visible only in manual capture mode. */
@@ -380,6 +391,12 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         // previous per-pixel loop sampled the same way).
         scalePaint.setFilterBitmap(false);
         scalePaint.setDither(false);
+
+        // The portrait panel is a copy of client pixels scaled uniformly to fit the band.
+        // Nearest-neighbour matches the main frame's sampling, keeping the bitmap-font UI
+        // crisp rather than blurred; Skia does the scaling at surface resolution.
+        portraitPanelPaint.setFilterBitmap(false);
+        portraitPanelPaint.setDither(false);
 
         // Bridge Desktop.browse() to the Android browser for in-game links
         java.awt.Desktop.openUrlHandler = url -> {
@@ -2081,7 +2098,87 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             startJagexLogin();
             return;
         }
-        launchGame();
+        if (oauthRefreshToken.isEmpty()) {
+            // Manually pasted session: there is nothing to refresh; let the client use it.
+            launchGame();
+            return;
+        }
+        if (sessionRefreshing) {
+            return;
+        }
+        sessionRefreshing = true;
+        btnPlay.setEnabled(false);
+        tvStatus.setText("Refreshing Jagex session...");
+        new Thread(() -> {
+            try {
+                // The stored JX_SESSION_ID is a short-lived game session. The OAuth
+                // refresh token is long-lived; use it to mint a fresh id_token and then a
+                // fresh game session, or the client's login server answers 401 once the
+                // old session has expired (the 19-day-old session that prompted this).
+                JagexOAuthClient.Tokens tokens = JagexOAuthClient.refreshTokens(oauthRefreshToken);
+                if (tokens.idToken == null || tokens.idToken.isEmpty()) {
+                    throw new IOException("refresh response had no id_token");
+                }
+                String newSessionId = JagexOAuthClient.createSession(tokens.idToken);
+                List<JagexOAuthClient.Account> accounts = JagexOAuthClient.listAccounts(newSessionId);
+                if (accounts.isEmpty()) {
+                    throw new IOException("no game characters on this account");
+                }
+                JagexOAuthClient.Account chosen = null;
+                for (JagexOAuthClient.Account a : accounts) {
+                    if (a.accountId.equals(characterId)) {
+                        chosen = a;
+                        break;
+                    }
+                }
+                if (chosen == null && accounts.size() == 1) {
+                    chosen = accounts.get(0);
+                }
+                if (chosen == null) {
+                    for (JagexOAuthClient.Account a : accounts) {
+                        if (a.displayName.equals(displayName)) {
+                            chosen = a;
+                            break;
+                        }
+                    }
+                }
+                final JagexOAuthClient.Account picked = chosen;
+                final String newSession = newSessionId;
+                Log.i(TAG, "Session refresh OK; session len=" + newSessionId.length()
+                    + ", accounts=" + accounts.size() + ", character=" + (picked != null));
+                oauthAccessToken = tokens.accessToken != null ? tokens.accessToken : "";
+                oauthRefreshToken = tokens.refreshToken != null ? tokens.refreshToken : oauthRefreshToken;
+                oauthExpiresAt = tokens.expiresAtMillis;
+                runOnUiThread(() -> {
+                    sessionRefreshing = false;
+                    btnPlay.setEnabled(true);
+                    if (picked != null) {
+                        saveSessionState(newSession, picked.accountId, picked.displayName);
+                        launchGame();
+                    } else {
+                        // Multiple characters and none matched the stored id: let the
+                        // existing chooser pick, then the user presses Play again.
+                        onLoginSucceeded(newSession, accounts);
+                    }
+                });
+            } catch (Exception e) {
+                Log.e(TAG, "Session refresh failed", e);
+                String message = String.valueOf(e.getMessage());
+                boolean authFailure = message.contains("400") || message.contains("401")
+                    || message.contains("403") || message.contains("invalid_grant")
+                    || message.contains("missing fields") || message.contains("no id_token");
+                runOnUiThread(() -> {
+                    sessionRefreshing = false;
+                    btnPlay.setEnabled(true);
+                    if (authFailure) {
+                        tvStatus.setText("Session expired — signing in again");
+                        startJagexLogin();
+                    } else {
+                        tvStatus.setText("Session refresh failed: " + message);
+                    }
+                });
+            }
+        }, "JagexSessionRefresh").start();
     }
 
     private void launchGame() {
@@ -2464,9 +2561,43 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                                 } else {
                                                     ((java.awt.Graphics) args[1]).drawImage(img, 0, 0, null);
                                                 }
+                                                // Portrait post-processing runs before the frame is handed
+                                                // to the render thread: the mask/scaled panel edit
+                                                // appletPixels, so notifying first let the render thread
+                                                // copy the pre-mask frame (both HUD panels visible, and
+                                                // the inventory flickering between the two copies).
+                                                boolean portrait = portraitMode && clientObject != null && clientClass != null;
+                                                if (portrait) {
+                                                    String status = ClientDisplay.applyPortraitLayout(
+                                                        clientObject, clientClass.getClassLoader(), frameW, frameH,
+                                                        portraitTab);
+                                                    if (!status.equals(portraitLayoutStatus)) {
+                                                        portraitLayoutStatus = status;
+                                                        runOnUiThread(() -> {
+                                                            refreshDisplayCard();
+                                                            layoutPortraitTabs();
+                                                        });
+                                                    }
+                                                    portraitTopRow = "ok".equals(status)
+                                                        ? ClientDisplay.appliedTopRow() : 0;
+                                                    if (portraitTopRow > 0) {
+                                                        // The scene is clipped to the band's top and the band
+                                                        // itself is blanked, so the HUD tabs own every pixel
+                                                        // below it (the client redraws the panels over black).
+                                                        clipPortraitScene(provider, portraitTopRow);
+                                                        clearPortraitBottomBand(provider);
+                                                        presentPortraitPanel();
+                                                    } else {
+                                                        portraitPanelVisible = false;
+                                                    }
+                                                } else {
+                                                    portraitLayoutStatus = "off";
+                                                    portraitTopRow = 0;
+                                                    portraitPanelVisible = false;
+                                                }
                                                 if (publish) {
-                                                    // Hand the completed frame to the render thread
-                                                    // (it waits for frameSeq to change).
+                                                    // Hand the completed (and portrait-processed) frame to
+                                                    // the render thread; it waits for frameSeq to change.
                                                     frameSeq++;
                                                     renderLock.notifyAll();
                                                 }
@@ -2475,39 +2606,6 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                                                 // A frame reached the surface: the boot overlay's job is done.
                                                 firstFramePresented = true;
                                                 runOnUiThread(MainActivity.this::hideBootOverlay);
-                                            }
-                                            // Portrait: force the client's widgets into the 70/30 split
-                                            // and blank the band below it. Both run *after* the blit:
-                                            // the frame just presented keeps the layout it was drawn
-                                            // with, and the next client frame uses what is applied here.
-                                            // Applying before the blit would make RuneLite overlays
-                                            // (which read the moved widget bounds) jump one frame ahead
-                                            // of the game UI they are composited with.
-                                            boolean portrait = portraitMode && clientObject != null && clientClass != null;
-                                            if (portrait) {
-                                                String status = ClientDisplay.applyPortraitLayout(
-                                                    clientObject, clientClass.getClassLoader(), frameW, frameH,
-                                                    portraitTab);
-                                                if (!status.equals(portraitLayoutStatus)) {
-                                                    portraitLayoutStatus = status;
-                                                    runOnUiThread(() -> {
-                                                        refreshDisplayCard();
-                                                        layoutPortraitTabs();
-                                                    });
-                                                }
-                                                portraitTopRow = "ok".equals(status)
-                                                    ? ClientDisplay.appliedTopRow() : 0;
-                                                if (portraitTopRow > 0) {
-                                                    // The scene is clipped to the band's top and the band
-                                                    // itself is blanked, so the HUD tabs own every pixel
-                                                    // below it (the client redraws the panels over black).
-                                                    clipPortraitScene(provider, portraitTopRow);
-                                                    clearPortraitBottomBand(provider);
-                                                    maskInactivePanel();
-                                                }
-                                            } else {
-                                                portraitLayoutStatus = "off";
-                                                portraitTopRow = 0;
                                             }
                                             lastBlitNanos = System.nanoTime() - blitStart;
                                         }
@@ -2885,6 +2983,16 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     }
                     int x = toGameX(event.getX());
                     int y = toGameY(event.getY());
+                    // The band below the game is host-drawn. A gesture there that is not on
+                    // the scaled panel must not reach the client: its native widgets are
+                    // hidden and a click would fall through to the world (the player walked).
+                    if (portraitMode && portraitTopRow > 0 && y >= portraitTopRow
+                        && !ClientDisplay.insidePortraitPanel(x, y)) {
+                        suppressUntilUp = true;
+                        pointerDown = false;
+                        lastMouseX = lastMouseY = -1;
+                        break;
+                    }
                     // A mouse always moves before it presses. The client's own
                     // menus (the world list) pick the row from the *hover*
                     // position, so without this move a tap acts on wherever the
@@ -3420,6 +3528,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void dispatchMouseEvent(int id, int x, int y, long when) {
+        // Portrait mapping happens once in emitPoint (this method delegates there).
+        // Mapping here as well inverted the panel scale twice, sending every press
+        // and click to the wrong widget/row.
         try {
             java.awt.Component target = resolveInputTarget();
             if (target == null) return;
@@ -3542,11 +3653,33 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     /**
+     * Maps a frame point through the portrait panel's scale. The presented panel is a
+     * scaled copy of the client widget, so a tap on it has to address the widget pixel
+     * under the finger, not the frame pixel. Leaves the point unchanged outside the
+     * panel (or when portrait is not active).
+     */
+    private int[] portraitTouch(int x, int y) {
+        mappedTouch[0] = x;
+        mappedTouch[1] = y;
+        if (portraitMode && portraitTopRow > 0) {
+            if (!ClientDisplay.mapPortraitPoint(x, y, mappedTouch) && y >= portraitTopRow) {
+                // A gesture that reaches the HUD band from outside the panel stays on the
+                // panel: the hidden native widgets/keyboard must never receive the point.
+                ClientDisplay.mapPortraitPointClamped(x, y, mappedTouch);
+            }
+        }
+        return mappedTouch;
+    }
+
+    /**
      * Constructs and dispatches a single synthesized mouse event to the
      * resolved client component. Guarded so a client listener throw cannot
      * unwind the calling thread.
      */
     private void emitPoint(int id, int x, int y, long when, int button) {
+        int[] mapped = portraitTouch(x, y);
+        x = mapped[0];
+        y = mapped[1];
         try {
             java.awt.Component target = resolveInputTarget();
             if (target == null) return;
@@ -4119,37 +4252,59 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+    private int[] portraitPanelScratch = new int[0];
+    private int portraitPanelSrcW, portraitPanelSrcH;
+    private int[] portraitPanelDst;
+    private boolean portraitPanelVisible;
+
     /**
-     * Blacks out everything in the band except the panel on show, in the <b>presented</b>
-     * copy: the band is tabbed, so exactly one panel belongs there. The client keeps drawing
-     * both (it owns their geometry and the layout that places them) -- masking is what makes
-     * the band a one-panel HUD. The panel's rect comes from the live widget bounds
-     * ({@link ClientDisplay#appliedChatRect()} / {@link ClientDisplay#appliedSideRect()}), so
-     * the game's own decorations around it (the side panel's paging arrows, its tab-icon row)
-     * disappear with it.
+     * Stages the selected portrait panel for the render thread: copies its pixels out of
+     * {@code appletPixels}, clears the whole band, and records the destination (the
+     * aspect-preserving fit inside the band's content rect). The render thread scales the
+     * panel with one uniform factor per axis at surface resolution; a Java per-pixel
+     * scale here would be too slow.
      *
-     * <p>Filling the presented copy rather than the client's buffer is deliberate: the client
-     * redraws both panels every frame, so a clear of its buffer would be repainted before the
-     * blit. The band above the panel's rect is already black (the rasterizer is clipped and
-     * the client's buffer below the split is blanked), so only the strips around the panel
-     * need painting here.
+     * <p>Runs on the client thread after the blit and before {@code frameSeq} is bumped,
+     * under {@code renderLock}: the render thread must see the cleared band and the staged
+     * pixels of the frame it is about to present.
      */
-    private void maskInactivePanel() {
+    private void presentPortraitPanel() {
         int[] px = appletPixels;
-        int[] panel = portraitTab == PORTRAIT_TAB_CHAT
-            ? ClientDisplay.appliedChatRect() : ClientDisplay.appliedSideRect();
+        int[] src = ClientDisplay.appliedPanelRect();
+        int[] dst = ClientDisplay.appliedPanelDst();
         int bandTop = portraitTopRow;
-        if (px == null || frameW <= 0 || panel == null || bandTop <= 0) {
+        portraitPanelVisible = false;
+        if (px == null || frameW <= 0 || frameH <= 0 || bandTop <= 0) {
             return;
         }
-        int left = Math.max(0, Math.min(frameW, panel[0]));
-        int right = Math.max(left, Math.min(frameW, panel[0] + panel[2]));
-        int top = Math.max(bandTop, Math.min(frameH, panel[1]));
-        int bottom = Math.max(top, Math.min(frameH, panel[1] + panel[3]));
-        fillRows(px, bandTop, top, 0, frameW);                  // above the panel
-        fillRows(px, bottom, frameH, 0, frameW);                // below it
-        fillRows(px, top, bottom, 0, left);                     // and the strips either side
-        fillRows(px, top, bottom, right, frameW);
+        boolean copied = false;
+        int srcW = 0, srcH = 0;
+        if (src != null && src[2] > 0 && src[3] > 0) {
+            int srcX = Math.max(0, src[0]);
+            int srcY = Math.max(0, src[1]);
+            srcW = Math.min(src[2], frameW - srcX);
+            srcH = Math.min(src[3], frameH - srcY);
+            if (srcW > 0 && srcH > 0) {
+                int need = srcW * srcH;
+                if (portraitPanelScratch.length < need) {
+                    portraitPanelScratch = new int[need];
+                }
+                for (int row = 0; row < srcH; row++) {
+                    System.arraycopy(px, (srcY + row) * frameW + srcX,
+                        portraitPanelScratch, row * srcW, srcW);
+                }
+                copied = true;
+            }
+        }
+        // Everything in the band is HUD chrome; the render thread draws the panel back.
+        fillRows(px, bandTop, frameH, 0, frameW);
+        if (!copied || dst == null || dst[2] <= 0 || dst[3] <= 0) {
+            return;
+        }
+        portraitPanelSrcW = srcW;
+        portraitPanelSrcH = srcH;
+        portraitPanelDst = dst;
+        portraitPanelVisible = true;
     }
 
     /** Zeros {@code px[rows y0..y1) x columns x0..x1)}. */
@@ -4737,6 +4892,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     }
 
     private void dispatchMouseWheel(int x, int y, int rotation, long when) {
+        int[] mapped = portraitTouch(x, y);
+        x = mapped[0];
+        y = mapped[1];
         java.awt.Component target = resolveInputTarget();
         if (target == null) return;
         java.awt.event.MouseWheelEvent ev = new java.awt.event.MouseWheelEvent(
@@ -5007,6 +5165,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 rebuildRenderGeometry();
                 scaleStart = System.nanoTime();
                 renderBitmap.setPixels(appletPixels, 0, frameW, 0, 0, frameW, frameH);
+                // Snapshot the staged portrait panel while the client thread is still
+                // holding renderLock; the copy below is drawn after the frame, filtered.
+                portraitDrawPanel = false;
+                if (portraitPanelVisible && portraitPanelDst != null
+                    && portraitPanelSrcW > 0 && portraitPanelSrcH > 0) {
+                    if (portraitPanelBitmap == null
+                        || portraitPanelBitmap.getWidth() != portraitPanelSrcW
+                        || portraitPanelBitmap.getHeight() != portraitPanelSrcH) {
+                        portraitPanelBitmap = Bitmap.createBitmap(portraitPanelSrcW,
+                            portraitPanelSrcH, Bitmap.Config.ARGB_8888);
+                        portraitPanelBitmap.setHasAlpha(false);
+                    }
+                    portraitPanelBitmap.setPixels(portraitPanelScratch, 0, portraitPanelSrcW,
+                        0, 0, portraitPanelSrcW, portraitPanelSrcH);
+                    portraitPanelSrcRect.set(0, 0, portraitPanelSrcW, portraitPanelSrcH);
+                    int[] d = portraitPanelDst;
+                    float sx = fitW / (float) frameW;
+                    float sy = fitH / (float) frameH;
+                    portraitPanelDstRect.set(
+                        fitLeft + d[0] * sx, fitTop + d[1] * sy,
+                        fitLeft + (d[0] + d[2]) * sx, fitTop + (d[1] + d[3]) * sy);
+                    portraitDrawPanel = true;
+                }
             }
             Canvas canvas = null;
             try {
@@ -5031,6 +5212,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     // rect (nearest-neighbour, see scalePaint) and composites it opaquely
                     // (setHasAlpha(false)).
                     canvas.drawBitmap(renderBitmap, srcRect, renderDst, scalePaint);
+                    if (portraitDrawPanel && portraitPanelBitmap != null) {
+                        // Draw the selected HUD panel in its aspect-preserving fitted rect
+                        // (ClientDisplay.fitPanelDst): uniform scale on both axes, centred
+                        // within the band's content area.
+                        canvas.drawBitmap(portraitPanelBitmap, portraitPanelSrcRect,
+                            portraitPanelDstRect, portraitPanelPaint);
+                    }
                     lastScaleNanos = System.nanoTime() - scaleStart;
 
                     // Diagnostic: report the game's state machine position periodically

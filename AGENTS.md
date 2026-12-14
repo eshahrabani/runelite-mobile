@@ -140,8 +140,12 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   `handleConsentFragment` — unchanged — consumes it. The redirect URI cannot be
   relaxed to escape this (Jagex refuses every other one, probed). Game session:
   `auth.jagex.com/game-session/v1/sessions` → `sessionId`,
-  `…/v1/accounts` (Bearer sessionId) → character picker. Legacy
-  (`login_provider=runescape`) accounts are rejected with a message.
+  `…/v1/accounts` (Bearer sessionId) → character picker. The sessionId is
+  short-lived, so `onPlayClicked` refreshes the stored OAuth refresh token,
+  creates a fresh game session, and selects the stored character before
+  launching; an auth failure falls back to `startJagexLogin` (a session older
+  than the game-session lifetime otherwise lands on the client's 401 login
+  error). Legacy (`login_provider=runescape`) accounts are rejected with a message.
   **Never set JX_ACCESS_TOKEN/JX_REFRESH_TOKEN alongside the session vars** —
   the client takes the wrong login branch and fails. The launcher also allows
   manual JX_* entry and imports `credentials.properties` from external
@@ -249,17 +253,34 @@ it downloads RuneLite's official injected client (pre-dexed by CI) and loads it 
   `clipPortraitScene` re-points the 3D rasterizer at the same array with a band-tall clip
   (`zk.ef(pixels, w, bandTop, depth)` — its height argument is the viewport the client projects
   through, so the scene is centred and scaled in the band, not cropped, verified on the device);
-  `clearPortraitBottomBand` zeroes the band in the client's buffer; and `maskInactivePanel` blacks out
-  everything in the *presented* copy except the selected panel. The band is **tabbed**: `Chat` or
-  `Side panel` (the host pill strip at the band's top edge, `portraitTab` in prefs) — one panel at a
-  time, the other masked, which is what replaced the original side-by-side plan.
-  `getTopLevelInterfaceId() == 161` is the gate: the welcome/ad screen reports 165 and fullscreen
-  interfaces differ, and then the band is `inactive` — nothing is clipped, cleared or masked.
+  `clearPortraitBottomBand` zeroes the band in the client's buffer; and `presentPortraitPanel`
+  copies the selected panel out of the *presented* copy, clears the whole band, and stages that copy
+  for the render thread, which draws it in an **aspect-preserving fitted rect** centred in the
+  band's content area with a nearest-neighbour `drawBitmap` (uniform scale, never stretched; the
+  side source is the 241×335 side column, so its top/bottom tab rows are included). The band is
+  **tabbed**: `Chat` or `Side panel` (the host pill strip at the band's top edge, `portraitTab` in
+  prefs) — one panel at a time, the other masked, which is what replaced the original side-by-side
+  plan. Touch input is inverted through the same transform (`ClientDisplay.mapPortraitPoint`,
+  applied once in `emitPoint` and `dispatchMouseWheel` — never in `dispatchMouseEvent`, which
+  delegates to `emitPoint`), so the fitted panel's buttons hit the widget pixel under the finger. A gesture that starts in the band but not on the panel is suppressed at
+  `ACTION_DOWN` (it used to fall through to the world and walk the player), and a gesture that
+  reaches the band from outside is clamped to the panel so its release can never become a world
+  click.
+  **This post-processing must run before `frameSeq` is bumped.** Notifying the render thread first
+  let it copy the pre-mask `appletPixels`: both panels stayed visible and the inventory flickered
+  between the masked and unmasked copies. The mask/stage edits `appletPixels` under `renderLock`,
+  then bumps the sequence.
+  The gate is `GameState.LOGGED_IN` **and** `getTopLevelInterfaceId() == 161`: the welcome/ad
+  screen reports 165, and after a logout the welcome screen can still report 161 (the play layout is
+  drawn underneath it), so the interface id alone put the black HUD band on the login screen and
+  remapped its touches to stale widgets. Otherwise the band is `inactive` — nothing is clipped,
+  cleared or masked.
   **The panels keep the client's own sizes.** Their rows are *siblings* of the interface root (the chat
   root reports no children), and the client's layout pass rewrites position and size between frames: a
   `setSize` reverted, a `setForcedPosition` offset moved the root without its rows, and re-running the
-  panels' scripts left the side panel empty (all measured). A genuinely wider chat/panel needs the
-  client's stretch mode or a host-side scaled copy **plus** an inverse transform in the touch path.
+  panels' scripts left the side panel empty (all measured). The host-side aspect-preserving fitted
+  copy plus the inverse touch transform is what fills the band; the client's own layout is never
+  written.
 - **Two client-resize traps, both fatal to the client thread** (the world freezes while
   every other thread keeps running; the frame log's `stop=` field marks the client
   taking its own shutdown: `to.re` armed, `ClientDisplay.shutdownDeadline`):

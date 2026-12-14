@@ -231,8 +231,14 @@ The same three keys are also written to `credentials.properties` under `getFiles
 `saveSessionState`, so it is refreshed on manual save and on character select.
 
 The OAuth `access_token` / `refresh_token` / expiry are captured and persisted to prefs
-(`oauth_access_token`, `oauth_refresh_token`, `oauth_expires_at`) but are **never used at
-runtime**, and `JagexOAuthClient.refreshTokens` is never called. Treat them as recorded-only.
+(`oauth_access_token`, `oauth_refresh_token`, `oauth_expires_at`). The stored `JX_SESSION_ID`
+is a short-lived **game session**, so on Play (`MainActivity.onPlayClicked`) a non-empty
+`oauthRefreshToken` refreshes the launcher tokens, creates a fresh game session from the new
+`id_token` (`POST /game-session/v1/sessions`), lists accounts, and selects the stored character
+before launching. A refresh failure that looks like an auth failure (`invalid_grant`, missing
+`id_token`, 400/401/403) falls back to `startJagexLogin`; manually pasted sessions have no
+refresh token and launch as-is. Without this refresh a session older than the game-session
+lifetime made the client answer `Login authentication error. Response code: 401 Unauthorized`.
 
 Sign-out (`MainActivity.signOut`) clears all `RuneLiteMobilePrefs`, resets the in-memory fields,
 deletes `getFilesDir()/credentials.properties`, stops the client, schedules a restart 400 ms out,

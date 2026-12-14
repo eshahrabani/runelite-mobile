@@ -289,6 +289,13 @@ final class ClientDisplay {
     private static volatile int appliedContentTop;
     /** The panels' rects in frame coordinates ({@code x, y, width, height}), or null. */
     private static volatile int[] chatRect, sideRect;
+    /**
+     * The selected panel's live rect and where the host presents it. The panel is copied
+     * out of the frame and scaled uniformly to fit the band's content rect (keeping its
+     * native aspect ratio, centred, so the UI is not warped), and touch mapping inverts
+     * that transform ({@link #mapPortraitPoint}).
+     */
+    private static volatile int[] panelSrc, panelDst;
 
     private static int lastFrameW, lastFrameH, lastTli, lastTab, layoutTicks, dumpedTli;
     private static Object lastChat;
@@ -296,7 +303,7 @@ final class ClientDisplay {
     // Resolved once per class loader: a client restart builds a new DexClassLoader, and
     // the cached Method objects of the old one cannot be invoked on the new widgets.
     private static ClassLoader widgetLoader;
-    private static Method clientGetWidget, clientTopLevelInterfaceId;
+    private static Method clientGetWidget, clientTopLevelInterfaceId, clientGetGameState;
     private static Method widgetGetWidth, widgetGetHeight, widgetGetOriginalX,
         widgetGetOriginalY, widgetGetOriginalWidth, widgetGetOriginalHeight, widgetGetType,
         widgetGetContentType;
@@ -321,6 +328,64 @@ final class ClientDisplay {
         return sideRect;
     }
 
+    /** The selected panel's source rect in frame coordinates, or null. */
+    static int[] appliedPanelRect() {
+        return panelSrc;
+    }
+
+    /** The selected panel's scaled destination in frame coordinates, or null. */
+    static int[] appliedPanelDst() {
+        return panelDst;
+    }
+
+    /**
+     * Inverts the portrait panel transform: a frame point inside the presented panel is
+     * mapped back to the client widget it was scaled from. Writes {@code out} and returns
+     * true when the point is on the panel; leaves {@code out} untouched and returns false
+     * outside it (black band / game area).
+     */
+    static boolean mapPortraitPoint(int x, int y, int[] out) {
+        int[] src = panelSrc, dst = panelDst;
+        if (src == null || dst == null || src[2] <= 0 || src[3] <= 0 || dst[2] <= 0 || dst[3] <= 0) {
+            return false;
+        }
+        if (!insidePortraitPanel(x, y)) {
+            return false;
+        }
+        int sx = src[0] + (x - dst[0]) * src[2] / dst[2];
+        int sy = src[1] + (y - dst[1]) * src[3] / dst[3];
+        out[0] = Math.max(src[0], Math.min(src[0] + src[2] - 1, sx));
+        out[1] = Math.max(src[1], Math.min(src[1] + src[3] - 1, sy));
+        return true;
+    }
+
+    /** True when a frame point is on the presented portrait panel. */
+    static boolean insidePortraitPanel(int x, int y) {
+        int[] dst = panelDst;
+        return dst != null && dst[2] > 0 && dst[3] > 0
+            && x >= dst[0] && x < dst[0] + dst[2]
+            && y >= dst[1] && y < dst[1] + dst[3];
+    }
+
+    /**
+     * Maps a frame point through the panel transform, clamping it to the panel first.
+     * Used for a gesture that reaches the HUD band from outside it: the point still has to
+     * address the panel (so a release cannot turn into a world click), never the hidden
+     * native widget positions behind the band.
+     */
+    static void mapPortraitPointClamped(int x, int y, int[] out) {
+        int[] src = panelSrc, dst = panelDst;
+        if (src == null || dst == null || src[2] <= 0 || src[3] <= 0 || dst[2] <= 0 || dst[3] <= 0) {
+            return;
+        }
+        int cx = Math.max(dst[0], Math.min(dst[0] + dst[2] - 1, x));
+        int cy = Math.max(dst[1], Math.min(dst[1] + dst[3] - 1, y));
+        int sx = src[0] + (cx - dst[0]) * src[2] / dst[2];
+        int sy = src[1] + (cy - dst[1]) * src[3] / dst[3];
+        out[0] = Math.max(src[0], Math.min(src[0] + src[2] - 1, sx));
+        out[1] = Math.max(src[1], Math.min(src[1] + src[3] - 1, sy));
+    }
+
     /**
      * Measures the portrait band: the split row ({@link #appliedTopRow()}), the content top
      * below the tab strip, and the two panels' rects. Returns {@code "ok"}, {@code
@@ -338,17 +403,26 @@ final class ClientDisplay {
         try {
             resolveWidgetApi(cl);
             int tli = intOf(clientTopLevelInterfaceId, client);
-            if (tli != 161) {
+            Object state = clientGetGameState.invoke(client);
+            // The post-logout welcome screen can still report toplevel 161 (the interface
+            // that is drawn underneath it), so the interface id alone is not enough: only
+            // LOGGED_IN has the play layout the band belongs to. Otherwise the login screen
+            // got the host's black HUD band and its touches were remapped to stale widgets.
+            if (tli != 161 || !"LOGGED_IN".equals(String.valueOf(state))) {
                 appliedTopRow = 0;
                 appliedContentTop = 0;
                 chatRect = null;
                 sideRect = null;
+                panelSrc = null;
+                panelDst = null;
                 return "inactive";
             }
             Object chat = widget(client, GROUP_CHAT, CHILD_CHAT);
             if (chat == null) {
                 appliedTopRow = 0;
                 appliedContentTop = 0;
+                panelSrc = null;
+                panelDst = null;
                 return "pending";    // the chatbox is not loaded yet
             }
             int bandTop = Math.round(frameH * 0.70f);
@@ -364,11 +438,17 @@ final class ClientDisplay {
 
             // The side panel is a toplevel child (161:38 on 1.13.2) found by its geometry
             // (right-hand column, panel-sized) rather than a pinned child id, and re-found
-            // now and then because the client rebuilds it as tabs are switched.
+            // now and then because the client rebuilds it as tabs are switched. The slot is
+            // the 200x281 inventory/panel root; its tab rows and paging arrows are siblings,
+            // so the source is widened to the smallest child that contains the slot (the
+            // 241x335 side column on 1.13.8) -- otherwise the top/bottom tab rows are cut.
             if (reload || periodic || sideRect == null) {
-                sideRect = rectOf(findSideSlot(client, tli, frameW, frameH));
+                sideRect = widenSideRect(client, tli,
+                    rectOf(findSideSlot(client, tli, frameW, frameH)));
             }
             chatRect = rectOf(chat);
+            panelSrc = clipPanelRect(tab == 0 ? chatRect : sideRect, frameW, frameH);
+            panelDst = fitPanelDst(panelSrc, frameW, contentTop, contentH);
             appliedTopRow = bandTop;
             appliedContentTop = contentTop;
             lastChat = chat;
@@ -392,6 +472,8 @@ final class ClientDisplay {
             appliedContentTop = 0;
             chatRect = null;
             sideRect = null;
+            panelSrc = null;
+            panelDst = null;
             Log.w(TAG, "portrait layout unavailable: " + t);
             return "unavailable: " + t;
         }
@@ -418,6 +500,80 @@ final class ClientDisplay {
             }
         }
         return null;
+    }
+
+    /**
+     * Widens the panel slot to its side column: the smallest toplevel-child rect that
+     * contains the slot and is at most twice its size. On 1.13.8 that is the 241x335
+     * container holding the 200x281 panel root, the 37-row top/bottom tab strips and the
+     * paging arrows; copying only the 200x281 root cuts those rows off when the panel is
+     * stretched. Falls back to the slot when no container matches.
+     */
+    private static int[] widenSideRect(Object client, int tli, int[] slot) throws Throwable {
+        if (slot == null) {
+            return null;
+        }
+        int[] best = null;
+        int bestArea = Integer.MAX_VALUE;
+        for (int child = 0; child < 128; child++) {
+            int[] r = rectOf(widget(client, tli, child));
+            if (r == null || r[2] < slot[2] || r[3] < slot[3]) {
+                continue;
+            }
+            boolean contains = r[0] <= slot[0] && r[1] <= slot[1]
+                && r[0] + r[2] >= slot[0] + slot[2] && r[1] + r[3] >= slot[1] + slot[3];
+            boolean larger = r[2] > slot[2] || r[3] > slot[3];
+            if (contains && larger && r[2] <= slot[2] * 2 && r[3] <= slot[3] * 2) {
+                int area = r[2] * r[3];
+                if (area < bestArea) {
+                    bestArea = area;
+                    best = r;
+                }
+            }
+        }
+        return best == null ? slot : best;
+    }
+
+    /**
+     * Clips a panel rect to the frame: {@code presentPortraitPanel} copies exactly this
+     * rect, and touch mapping must use the same source bounds as the drawn panel.
+     */
+    private static int[] clipPanelRect(int[] r, int frameW, int frameH) {
+        if (r == null) {
+            return null;
+        }
+        int x0 = Math.max(0, r[0]);
+        int y0 = Math.max(0, r[1]);
+        int x1 = Math.min(frameW, r[0] + r[2]);
+        int y1 = Math.min(frameH, r[1] + r[3]);
+        if (x1 <= x0 || y1 <= y0) {
+            return null;
+        }
+        return new int[]{x0, y0, x1 - x0, y1 - y0};
+    }
+
+    /**
+     * Fits a panel into the band's content rect with one scale factor on both axes,
+     * centred: the chatbox (519x165) is width-limited and the side column (241x335) is
+     * height-limited, so stretching either to the full rect made its pixels and text
+     * look warped. The result is the rect the host draws into and the inverse touch
+     * transform uses.
+     */
+    private static int[] fitPanelDst(int[] src, int frameW, int contentTop, int contentH) {
+        if (src == null || src[2] <= 0 || src[3] <= 0 || frameW <= 0 || contentH <= 0) {
+            return null;
+        }
+        int dstW, dstH;
+        if ((long) frameW * src[3] <= (long) contentH * src[2]) {
+            dstW = frameW;
+            dstH = Math.max(1, Math.min(contentH, Math.round(frameW * src[3] / (float) src[2])));
+        } else {
+            dstH = contentH;
+            dstW = Math.max(1, Math.min(frameW, Math.round(contentH * src[2] / (float) src[3])));
+        }
+        int dstX = (frameW - dstW) / 2;
+        int dstY = contentTop + (contentH - dstH) / 2;
+        return new int[]{dstX, dstY, dstW, dstH};
     }
 
     private static int[] rectOf(Object w) {
@@ -484,6 +640,7 @@ final class ClientDisplay {
         Class<?> clientIface = cl.loadClass("net.runelite.api.Client");
         clientGetWidget = clientIface.getMethod("getWidget", int.class, int.class);
         clientTopLevelInterfaceId = clientIface.getMethod("getTopLevelInterfaceId");
+        clientGetGameState = clientIface.getMethod("getGameState");
         Class<?> w = cl.loadClass("net.runelite.api.widgets.Widget");
         widgetGetWidth = w.getMethod("getWidth");
         widgetGetHeight = w.getMethod("getHeight");
@@ -502,6 +659,8 @@ final class ClientDisplay {
         lastFrameH = 0;
         chatRect = null;
         sideRect = null;
+        panelSrc = null;
+        panelDst = null;
         dumpedTli = 0;
     }
 
