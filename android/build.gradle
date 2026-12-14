@@ -133,6 +133,8 @@ project.ext.RL_JAR_PREFIXES = ['client-', 'injected-client-'] + project.ext.RL_R
 // shims written in android/src/main/java/net/runelite/client/ui/.
 project.ext.HOST_REPLACED_CLASSES = [
     'net/runelite/client/ui/ClientUI.class',
+    'net/runelite/client/ui/ClientToolbar.class',
+    'net/runelite/client/ui/Sidebar.class',
     'net/runelite/client/ui/SplashScreen.class',
     'net/runelite/client/ui/FatalErrorDialog.class',
     'net/runelite/client/ui/ContainableFrame.class',
